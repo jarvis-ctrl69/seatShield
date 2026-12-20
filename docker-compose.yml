@@ -53,7 +53,7 @@ services:
     build: ./client
     container_name: seatshield-nginx-lb
     ports:
-      - "8080:80"
+      - "3001:80"
     depends_on:
       - api-1
       - api-2
