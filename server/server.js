@@ -3,6 +3,7 @@ const cors = require('cors');
 const mongoose = require('mongoose');
 const Redis = require('ioredis');
 const os = require('os');
+const jwt = require('jsonwebtoken');
 require('dotenv').config();
 
 const Event = require('./models/Event');
@@ -13,6 +14,10 @@ const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/seatshield
 const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 const REPLICA_ID = process.env.REPLICA_ID || os.hostname();
 const APP_VERSION = 'v1.0.0';
+
+const JWT_SECRET = process.env.JWT_SECRET || 'fallback_dev_secret';
+const ADMIN_USER = process.env.ADMIN_USER;
+const ADMIN_PASS = process.env.ADMIN_PASS;
 
 app.use(cors());
 app.use(express.json());
@@ -142,6 +147,62 @@ app.get('/metrics', (req, res) => {
         ...metrics,
         cacheHitRatioPercent: hitRatio
     });
+});
+// ==========================================
+// 3.5 ADMIN AUTH & PROTECTED STATS
+// ==========================================
+function requireAdmin(req, res, next) {
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
+    if (!token) return res.status(401).json({ error: 'Admin login required' });
+
+    jwt.verify(token, JWT_SECRET, (err, decoded) => {
+        if (err || decoded.role !== 'admin') {
+            return res.status(403).json({ error: 'Invalid or expired admin token' });
+        }
+        req.admin = decoded;
+        next();
+    });
+}
+
+app.post('/api/admin/login', (req, res) => {
+    const { username, password } = req.body;
+    if (!ADMIN_USER || !ADMIN_PASS) {
+        return res.status(500).json({ error: 'Admin credentials not configured in .env' });
+    }
+    if (username !== ADMIN_USER || password !== ADMIN_PASS) {
+        return res.status(401).json({ error: 'Invalid admin credentials' });
+    }
+
+    const token = jwt.sign({ username, role: 'admin' }, JWT_SECRET, { expiresIn: '2h' });
+    res.json({ message: 'Admin authenticated', token, username });
+});
+
+app.get('/api/admin/stats', requireAdmin, async (req, res) => {
+    try {
+        const totalReads = metrics.cacheHits + metrics.cacheMisses;
+        const hitRatio = totalReads > 0 ? Math.round((metrics.cacheHits / totalReads) * 100) : 0;
+        const events = await Event.find({}, 'title venue seats.status').lean();
+        const eventStats = events.map((e) => {
+            const booked = e.seats.filter((s) => s.status === 'booked').length;
+            return {
+                _id: e._id,
+                title: e.title,
+                venue: e.venue,
+                bookedSeats: booked,
+                totalSeats: e.seats.length
+            };
+        });
+
+        res.json({
+            replicaId: REPLICA_ID,
+            ...metrics,
+            cacheHitRatioPercent: hitRatio,
+            eventStats
+        });
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
 });
 
 // ==========================================

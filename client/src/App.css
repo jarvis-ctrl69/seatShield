@@ -311,3 +311,46 @@ button {
   border-radius: 6px;
   font-size: 13px;
 }
+
+.btn-primary-nav {
+  background: #2563eb;
+  color: white;
+  border: none;
+  padding: 8px 14px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.login-box {
+  max-width: 440px;
+  margin: 40px auto;
+}
+
+input[type="password"] {
+  width: 100%;
+  padding: 10px;
+  background: #0f172a;
+  border: 1px solid #475569;
+  border-radius: 6px;
+  color: white;
+  margin-bottom: 12px;
+}
+
+.stats-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 12px;
+  font-size: 14px;
+}
+
+.stats-table th,
+.stats-table td {
+  padding: 10px;
+  text-align: left;
+  border-bottom: 1px solid #334155;
+}
+
+.stats-table th {
+  color: #94a3b8;
+}
