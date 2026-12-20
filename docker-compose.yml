@@ -1,0 +1,62 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: seatshield-mongo-db
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: seatshield-redis-cache
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api-1:
+    build: ./server
+    container_name: seatshield-api-1
+    env_file: ./server/.env
+    environment:
+      - PORT=5000
+      - REPLICA_ID=api-replica-1
+      - MONGO_URI=mongodb://mongo:27017/seatshield
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  api-2:
+    build: ./server
+    container_name: seatshield-api-2
+    env_file: ./server/.env
+    environment:
+      - PORT=5000
+      - REPLICA_ID=api-replica-2
+      - MONGO_URI=mongodb://mongo:27017/seatshield
+      - REDIS_URL=redis://redis:6379
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build: ./client
+    container_name: seatshield-nginx-lb
+    ports:
+      - "8080:80"
+    depends_on:
+      - api-1
+      - api-2
+
+volumes:
+  mongo_data:
