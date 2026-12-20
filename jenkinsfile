@@ -4,7 +4,7 @@ pipeline {
     environment {
         APP_URL = 'http://localhost:8080'
         MAX_CACHE_LATENCY_MS = '50'
-        // In production Jenkins, bind these with credentials('seatshield-admin')
+        // Binds username (_USR) and password (_PSW) securely from Jenkins Credentials Manager
         ADMIN_CREDS = credentials('seatshield-admin')
     }
 
@@ -46,11 +46,11 @@ pipeline {
 
         stage('4. Automated Redis Cache-Busting') {
             steps {
-                echo 'Authenticating as Admin and flushing stale Redis caches post-deploy...'
+                echo 'Authenticating as Admin via Jenkins Credentials and flushing stale Redis caches...'
                 sh '''
                     TOKEN=$(curl -s -X POST ${APP_URL}/api/admin/login \
                       -H "Content-Type: application/json" \
-                      -d "{\\"username\\":\\"${ADMIN_USER}\\",\\"password\\":\\"${ADMIN_PASS}\\"}" \
+                      -d "{\\"username\\":\\"${ADMIN_CREDS_USR}\\",\\"password\\":\\"${ADMIN_CREDS_PSW}\\"}" \
                       | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.token || '')")
 
                     if [ -z "$TOKEN" ]; then
