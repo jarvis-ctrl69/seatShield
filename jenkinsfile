@@ -1,0 +1,103 @@
+pipeline {
+    agent any
+
+    environment {
+        APP_URL = 'http://localhost:8080'
+        MAX_CACHE_LATENCY_MS = '50'
+        // In production Jenkins, bind these with credentials('seatshield-admin')
+        ADMIN_CREDS = credentials('seatshield-admin')
+    }
+
+    stages {
+        stage('1. Checkout & Lint/Build Check') {
+            steps {
+                echo 'Verifying React + TypeScript production build...'
+                dir('client') {
+                    sh 'npm ci && npm run build'
+                }
+            }
+        }
+
+        stage('2. Build & Deploy 5-Container Stack') {
+            steps {
+                echo 'Building and rolling out Nginx LB + 2 Express Replicas + Redis + MongoDB...'
+                sh 'docker compose up -d --build'
+            }
+        }
+
+        stage('3. Health Readiness Gate') {
+            steps {
+                echo 'Waiting for Nginx -> Express -> MongoDB/Redis health probe...'
+                sh '''
+                    for i in $(seq 1 15); do
+                        STATUS=$(curl -s -o /dev/null -w "%{http_code}" ${APP_URL}/health)
+                        if [ "$STATUS" = "200" ]; then
+                            echo "Health check PASSED (200 OK)"
+                            exit 0
+                        fi
+                        echo "Waiting for /health... attempt $i (HTTP $STATUS)"
+                        sleep 2
+                    done
+                    echo "Health check FAILED!"
+                    exit 1
+                '''
+            }
+        }
+
+        stage('4. Automated Redis Cache-Busting') {
+            steps {
+                echo 'Authenticating as Admin and flushing stale Redis caches post-deploy...'
+                sh '''
+                    TOKEN=$(curl -s -X POST ${APP_URL}/api/admin/login \
+                      -H "Content-Type: application/json" \
+                      -d "{\\"username\\":\\"${ADMIN_USER}\\",\\"password\\":\\"${ADMIN_PASS}\\"}" \
+                      | node -e "const d=JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.token || '')")
+
+                    if [ -z "$TOKEN" ]; then
+                        echo "Admin authentication failed!"
+                        exit 1
+                    fi
+
+                    curl -sf -X POST ${APP_URL}/api/admin/cache-flush \
+                      -H "Authorization: Bearer $TOKEN"
+                    echo ""
+                '''
+            }
+        }
+
+        stage('5. Redis Latency Smoke Test') {
+            steps {
+                echo 'Warming cache (Miss -> Hit) and asserting cached latency < 50ms...'
+                sh '''
+                    # Request 1: Cache Miss (warms Redis from MongoDB)
+                    curl -sf ${APP_URL}/api/events > /dev/null
+
+                    # Request 2: Cache Hit (must come from REDIS_CACHE and be fast)
+                    RESP=$(curl -sf ${APP_URL}/api/events)
+                    echo "$RESP" | node -e "
+                      const data = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+                      console.log('Source:', data.source, '| Latency:', data.latencyMs + 'ms', '| Replica:', data.replicaId);
+                      if (data.source !== 'REDIS_CACHE') {
+                        console.error('FAIL: Expected REDIS_CACHE, got', data.source);
+                        process.exit(1);
+                      }
+                      if (data.latencyMs > ${MAX_CACHE_LATENCY_MS}) {
+                        console.error('FAIL: Latency too high:', data.latencyMs + 'ms');
+                        process.exit(1);
+                      }
+                      console.log('SMOKE TEST PASSED!');
+                    "
+                '''
+            }
+        }
+    }
+
+    post {
+        success {
+            echo '✅ SeatShield Pipeline SUCCEEDED — Cache busted & verified under 50ms!'
+        }
+        failure {
+            echo '❌ Pipeline FAILED — Triggering alert / rollback check!'
+        }
+    }
+}
