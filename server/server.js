@@ -51,6 +51,10 @@ function generateSeats() {
 }
 
 async function seedEventsIfEmpty() {
+    // Distributed Redis lock prevents api-1 & api-2 from double-seeding on startup
+    const lock = await redis.set('lock:seed-db', REPLICA_ID, 'EX', 15, 'NX');
+    if (!lock) return;
+
     const count = await Event.countDocuments();
     if (count === 0) {
         await Event.insertMany([
@@ -110,11 +114,10 @@ async function rateLimiter(req, res, next) {
         }
         next();
     } catch (err) {
-        next(); // Fail-open if Redis is temporarily unavailable
+        next();
     }
 }
 
-// Apply rate limiter to all /api routes
 app.use('/api', rateLimiter);
 
 // ==========================================
@@ -148,6 +151,7 @@ app.get('/metrics', (req, res) => {
         cacheHitRatioPercent: hitRatio
     });
 });
+
 // ==========================================
 // 3.5 ADMIN AUTH & PROTECTED STATS
 // ==========================================
@@ -209,7 +213,6 @@ app.get('/api/admin/stats', requireAdmin, async (req, res) => {
 // 4. EVENT & SEAT ROUTES (Cache-Aside + Locks)
 // ==========================================
 
-// GET all events (Cached in Redis for 60s)
 app.get('/api/events', async (req, res) => {
     const start = Date.now();
     const cacheKey = 'events:all';
@@ -251,7 +254,6 @@ app.get('/api/events', async (req, res) => {
     }
 });
 
-// GET single event with live seat map + active Redis locks
 app.get('/api/events/:id', async (req, res) => {
     const start = Date.now();
     const eventId = req.params.id;
@@ -273,7 +275,6 @@ app.get('/api/events/:id', async (req, res) => {
             await redis.set(cacheKey, JSON.stringify(eventData), 'EX', 60);
         }
 
-        // Overlay real-time Redis seat locks (held for 30s during checkout)
         const lockKeys = eventData.seats.map((s) => `lock:${eventId}:${s.seatNumber}`);
         const lockValues = lockKeys.length > 0 ? await redis.mget(lockKeys) : [];
 
@@ -296,7 +297,6 @@ app.get('/api/events/:id', async (req, res) => {
     }
 });
 
-// POST acquire 30-second distributed Redis lock on a seat
 app.post('/api/events/:id/lock', async (req, res) => {
     const eventId = req.params.id;
     const { seatNumber, userId } = req.body;
@@ -314,7 +314,6 @@ app.post('/api/events/:id/lock', async (req, res) => {
             return res.status(409).json({ error: `Seat ${seatNumber} is already booked!` });
         }
 
-        // Atomic distributed lock: SET NX EX 30
         const lockKey = `lock:${eventId}:${seatNumber}`;
         const acquired = await redis.set(lockKey, userId, 'EX', 30, 'NX');
 
@@ -341,7 +340,6 @@ app.post('/api/events/:id/lock', async (req, res) => {
     }
 });
 
-// POST confirm booking (MongoDB atomic update + cache invalidation)
 app.post('/api/events/:id/book', async (req, res) => {
     const eventId = req.params.id;
     const { seatNumber, userId, userName } = req.body;
@@ -357,7 +355,6 @@ app.post('/api/events/:id/book', async (req, res) => {
             return res.status(409).json({ error: `Seat ${seatNumber} is locked by another user!` });
         }
 
-        // Atomically update seat in MongoDB only if still available
         const updated = await Event.findOneAndUpdate(
             { _id: eventId, 'seats.seatNumber': seatNumber, 'seats.status': 'available' },
             {
@@ -374,7 +371,6 @@ app.post('/api/events/:id/book', async (req, res) => {
             return res.status(409).json({ error: `Seat ${seatNumber} was already booked!` });
         }
 
-        // Release lock & invalidate stale Redis caches
         await redis.del(lockKey, `event:${eventId}`, 'events:all');
         metrics.bookingsConfirmed++;
 
@@ -387,8 +383,8 @@ app.post('/api/events/:id/book', async (req, res) => {
     }
 });
 
-// POST Admin Cache-Flush (Used by Jenkins pipeline after deployments!)
-app.post('/api/admin/cache-flush', async (req, res) => {
+// POST Admin Cache-Flush (Protected by JWT + Used by Jenkins pipeline!)
+app.post('/api/admin/cache-flush', requireAdmin, async (req, res) => {
     try {
         const keys = await redis.keys('event*');
         if (keys.length > 0) await redis.del(...keys);
