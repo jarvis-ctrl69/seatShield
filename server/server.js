@@ -39,13 +39,13 @@ const metrics = {
 // ==========================================
 // 1. HELPER: Generate 32 Seats (A1..D8) & Seed DB
 // ==========================================
-function generateSeats() {
-    const rows = ['A', 'B', 'C', 'D'];
+function generateSeats(totalSeats = 32) {
+    const count = Math.max(8, Math.min(80, parseInt(totalSeats) || 32));
     const seats = [];
-    for (const r of rows) {
-        for (let c = 1; c <= 8; c++) {
-            seats.push({ seatNumber: `${r}${c}`, status: 'available' });
-        }
+    for (let i = 0; i < count; i++) {
+        const rowLetter = String.fromCharCode(65 + Math.floor(i / 8)); // A, B, C...
+        const seatNum = (i % 8) + 1;
+        seats.push({ seatNumber: `${rowLetter}${seatNum}`, status: 'available' });
     }
     return seats;
 }
@@ -203,6 +203,51 @@ app.get('/api/admin/stats', requireAdmin, async (req, res) => {
             ...metrics,
             cacheHitRatioPercent: hitRatio,
             eventStats
+        });
+        // Create a new Event (Admin Only) + invalidate Redis list cache
+        app.post('/api/admin/events', requireAdmin, async (req, res) => {
+            try {
+                const { title, venue, date, price, totalSeats } = req.body;
+                if (!title || !venue || !date || !price) {
+                    return res.status(400).json({ error: 'title, venue, date, and price are required' });
+                }
+
+                const newEvent = await Event.create({
+                    title,
+                    venue,
+                    date,
+                    price: Number(price),
+                    seats: generateSeats(totalSeats)
+                });
+
+                await redis.del('events:all');
+                res.status(201).json({
+                    message: `Event "${title}" created with ${newEvent.seats.length} seats!`,
+                    event: newEvent,
+                    replicaId: REPLICA_ID
+                });
+            } catch (err) {
+                res.status(500).json({ error: err.message });
+            }
+        });
+
+        // Reset all seats in an event back to available (Admin Only)
+        app.post('/api/admin/events/:id/reset', requireAdmin, async (req, res) => {
+            try {
+                const event = await Event.findById(req.params.id);
+                if (!event) return res.status(404).json({ error: 'Event not found' });
+
+                event.seats = event.seats.map((s) => ({ seatNumber: s.seatNumber, status: 'available', bookedBy: null, bookedAt: null }));
+                await event.save();
+
+                const lockKeys = await redis.keys(`lock:${event._id}:*`);
+                if (lockKeys.length > 0) await redis.del(...lockKeys);
+                await redis.del(`event:${event._id}`, 'events:all');
+
+                res.json({ message: `All seats reset for "${event.title}"`, replicaId: REPLICA_ID });
+            } catch (err) {
+                res.status(500).json({ error: err.message });
+            }
         });
     } catch (err) {
         res.status(500).json({ error: err.message });

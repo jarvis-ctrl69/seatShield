@@ -47,22 +47,34 @@ function App() {
   const [buyerName, setBuyerName] = useState<string>('');
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  // Live Rate-Limit Countdown Timer
+  const [rateLimitTimer, setRateLimitTimer] = useState<number>(0);
+
   // Admin Auth & Stats State
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [adminUser, setAdminUser] = useState('');
   const [adminPass, setAdminPass] = useState('');
   const [authError, setAuthError] = useState('');
   const [adminStats, setAdminStats] = useState<AdminStats | null>(null);
+  const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [lastSource, setLastSource] = useState<{ source: string; latencyMs: number; replicaId: string }>({
     source: 'INIT',
     latencyMs: 0,
     replicaId: '-'
   });
 
+  // Create Event Form State
+  const [newTitle, setNewTitle] = useState('');
+  const [newVenue, setNewVenue] = useState('');
+  const [newDate, setNewDate] = useState('2027-02-10 19:00');
+  const [newPrice, setNewPrice] = useState('2500');
+  const [newSeats, setNewSeats] = useState('32');
+
   useEffect(() => {
     fetchEvents();
   }, []);
 
+  // 30s Seat Lock Countdown
   useEffect(() => {
     if (lockTimer <= 0) {
       if (lockedSeat) {
@@ -76,12 +88,33 @@ function App() {
     return () => clearTimeout(id);
   }, [lockTimer, lockedSeat]);
 
+  // Live Rate-Limit Cooldown Timer
+  useEffect(() => {
+    if (rateLimitTimer <= 0) return;
+    const id = setTimeout(() => {
+      if (rateLimitTimer === 1) {
+        setStatusMsg({ type: 'ok', text: '✅ Rate-limit window reset! Requests allowed again.' });
+      }
+      setRateLimitTimer((t) => t - 1);
+    }, 1000);
+    return () => clearTimeout(id);
+  }, [rateLimitTimer]);
+
+  // Live Auto-Refresh for Admin Dashboard (every 3s)
+  useEffect(() => {
+    if (view !== 'admin' || !adminToken || !autoRefresh) return;
+    const interval = setInterval(() => {
+      fetchAdminStats(adminToken);
+    }, 3000);
+    return () => clearInterval(interval);
+  }, [view, adminToken, autoRefresh]);
+
   const fetchEvents = async () => {
     try {
       const res = await fetch(`${API_BASE}/api/events`);
       const data = await res.json();
       if (res.status === 429) {
-        setStatusMsg({ type: 'err', text: `🛡️ ${data.error}` });
+        setRateLimitTimer(data.retryAfterSeconds || 30);
         return;
       }
       setEvents(data.events || []);
@@ -96,7 +129,7 @@ function App() {
       const res = await fetch(`${API_BASE}/api/events/${id}`);
       const data = await res.json();
       if (res.status === 429) {
-        setStatusMsg({ type: 'err', text: `🛡️ ${data.error}` });
+        setRateLimitTimer(data.retryAfterSeconds || 30);
         return;
       }
       setSelectedEvent(data.event);
@@ -111,9 +144,12 @@ function App() {
       const res = await fetch(`${API_BASE}/api/admin/stats`, {
         headers: { Authorization: `Bearer ${token}` }
       });
-      if (res.ok) {
-        setAdminStats(await res.json());
+      if (res.status === 429) {
+        const data = await res.json();
+        setRateLimitTimer(data.retryAfterSeconds || 30);
+        return;
       }
+      if (res.ok) setAdminStats(await res.json());
     } catch { }
   };
 
@@ -136,6 +172,53 @@ function App() {
       fetchAdminStats(data.token);
     } catch {
       setAuthError('Server unreachable');
+    }
+  };
+
+  const handleCreateEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/admin/events`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`
+        },
+        body: JSON.stringify({
+          title: newTitle,
+          venue: newVenue,
+          date: newDate,
+          price: Number(newPrice),
+          totalSeats: Number(newSeats)
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setStatusMsg({ type: 'err', text: data.error });
+        return;
+      }
+      setStatusMsg({ type: 'ok', text: `🎉 ${data.message}` });
+      setNewTitle('');
+      setNewVenue('');
+      fetchAdminStats(adminToken);
+      fetchEvents();
+    } catch {
+      setStatusMsg({ type: 'err', text: 'Failed to create event' });
+    }
+  };
+
+  const handleResetSeats = async (eventId: string) => {
+    if (!adminToken) return;
+    const res = await fetch(`${API_BASE}/api/admin/events/${eventId}/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` }
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setStatusMsg({ type: 'ok', text: `🔄 ${data.message}` });
+      fetchAdminStats(adminToken);
+      fetchEvents();
     }
   };
 
@@ -207,7 +290,8 @@ function App() {
       const res = await fetch(`${API_BASE}/api/events`);
       if (res.status === 429) {
         const data = await res.json();
-        setStatusMsg({ type: 'err', text: `🛡️ 429 Blocked! ${data.error} (Wait ${data.retryAfterSeconds}s)` });
+        setRateLimitTimer(data.retryAfterSeconds || 30);
+        setStatusMsg(null);
         break;
       }
     }
@@ -224,7 +308,7 @@ function App() {
         <div className="header-actions">
           <button
             className={view === 'user' ? 'btn-primary-nav' : 'btn-secondary'}
-            onClick={() => { setView('user'); setStatusMsg(null); }}
+            onClick={() => { setView('user'); setStatusMsg(null); fetchEvents(); }}
           >
             🎟️ Book Tickets
           </button>
@@ -240,6 +324,14 @@ function App() {
           </button>
         </div>
       </header>
+
+      {/* Live Ticking Rate-Limit Cooldown Banner */}
+      {rateLimitTimer > 0 && (
+        <div className="alert alert-err">
+          🛡️ <strong>429 Bot Protection Active!</strong> Redis Rate Limiter is blocking requests — resets in{' '}
+          <strong>{rateLimitTimer}s</strong>
+        </div>
+      )}
 
       {statusMsg && (
         <div className={`alert ${statusMsg.type === 'ok' ? 'alert-ok' : 'alert-err'}`}>
@@ -348,7 +440,7 @@ function App() {
           {!adminToken ? (
             <div className="event-card login-box">
               <h2>🔒 Admin Authentication</h2>
-              <p className="meta">Sign in with your <code>.env</code> admin credentials to view Redis telemetry & booking stats.</p>
+              <p className="meta">Sign in with your <code>.env</code> admin credentials to manage events & view Redis telemetry.</p>
               {authError && <div className="alert alert-err">⚠️ {authError}</div>}
               <form onSubmit={handleAdminLogin}>
                 <label className="input-label">Username:</label>
@@ -361,9 +453,14 @@ function App() {
           ) : (
             <div>
               <div className="section-top">
-                <h2>📊 System Telemetry & Booking Stats</h2>
+                <h2>📊 Live System Telemetry & Management</h2>
                 <div className="header-actions">
-                  <button className="btn-secondary" onClick={() => fetchAdminStats(adminToken)}>🔄 Refresh Stats</button>
+                  <button
+                    className={autoRefresh ? 'btn-primary-nav' : 'btn-secondary'}
+                    onClick={() => setAutoRefresh(!autoRefresh)}
+                  >
+                    {autoRefresh ? '🟢 Live Poll (3s)' : '⏸️ Poll Paused'}
+                  </button>
                   <button className="btn-secondary" onClick={handleFlushCache}>🧹 Flush Redis Cache</button>
                   <button className="btn-danger" onClick={handleSimulateBotFlood}>🤖 Test Bot Rate-Limit</button>
                   <button className="btn-danger" onClick={() => { setAdminToken(null); setAdminStats(null); }}>🚪 Log Out</button>
@@ -395,26 +492,64 @@ function App() {
                 </div>
               </div>
 
-              <div className="event-card">
-                <h3>Event Ticket Sales Breakdown</h3>
-                <table className="stats-table">
-                  <thead>
-                    <tr>
-                      <th>Event</th>
-                      <th>Venue</th>
-                      <th>Seats Sold</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {adminStats?.eventStats.map((e) => (
-                      <tr key={e._id}>
-                        <td><strong>{e.title}</strong></td>
-                        <td>{e.venue}</td>
-                        <td>{e.bookedSeats} / {e.totalSeats}</td>
+              <div className="admin-grid">
+                {/* Create New Event Form */}
+                <div className="event-card">
+                  <h3>➕ Create New Event</h3>
+                  <form onSubmit={handleCreateEvent} className="create-form">
+                    <label className="input-label">Event Title:</label>
+                    <input type="text" placeholder="e.g. DevOps Hackathon 2027" value={newTitle} onChange={(e) => setNewTitle(e.target.value)} required />
+
+                    <label className="input-label">Venue:</label>
+                    <input type="text" placeholder="e.g. Bengaluru Tech Park" value={newVenue} onChange={(e) => setNewVenue(e.target.value)} required />
+
+                    <div className="form-row">
+                      <div>
+                        <label className="input-label">Date & Time:</label>
+                        <input type="text" value={newDate} onChange={(e) => setNewDate(e.target.value)} required />
+                      </div>
+                      <div>
+                        <label className="input-label">Price (₹):</label>
+                        <input type="number" min="0" value={newPrice} onChange={(e) => setNewPrice(e.target.value)} required />
+                      </div>
+                      <div>
+                        <label className="input-label">Seats (8–80):</label>
+                        <input type="number" min="8" max="80" value={newSeats} onChange={(e) => setNewSeats(e.target.value)} required />
+                      </div>
+                    </div>
+
+                    <button type="submit" className="btn-confirm">Publish Event & Bust Cache</button>
+                  </form>
+                </div>
+
+                {/* Sales Breakdown Table */}
+                <div className="event-card">
+                  <h3>🎫 Event Ticket Sales Breakdown</h3>
+                  <table className="stats-table">
+                    <thead>
+                      <tr>
+                        <th>Event</th>
+                        <th>Venue</th>
+                        <th>Sold</th>
+                        <th>Action</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {adminStats?.eventStats.map((e) => (
+                        <tr key={e._id}>
+                          <td><strong>{e.title}</strong></td>
+                          <td>{e.venue}</td>
+                          <td>{e.bookedSeats} / {e.totalSeats}</td>
+                          <td>
+                            <button className="btn-secondary" onClick={() => handleResetSeats(e._id)}>
+                              🔄 Reset
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             </div>
           )}
